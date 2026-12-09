@@ -1,0 +1,47 @@
+[project]
+name = "mizan"
+version = "0.1.0"
+description = "Multi-tenant invoice reconciliation on Delta Lake. Portfolio project, synthetic data."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "tzdata>=2024.1", # Asia/Riyadh on Windows and slim containers
+]
+
+[project.scripts]
+mizan = "mizan.cli:main"
+
+[dependency-groups]
+# Laptop-side tools (load Postgres, run the bridge, upload files). Not needed on Databricks.
+local = [
+    "psycopg[binary]>=3.2",
+    "confluent-kafka>=2.5",
+    "databricks-sdk>=0.40",
+]
+dev = [
+    "pytest>=8",
+    "hypothesis>=6.100",
+    "ruff>=0.6",
+    "pandas>=2.1", # tests the Spark per-merchant function without Spark
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mizan"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.uv]
+default-groups = ["dev", "local"] # a plain `uv sync` installs everything used on the laptop

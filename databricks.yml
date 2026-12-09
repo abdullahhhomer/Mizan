@@ -1,0 +1,77 @@
+# Databricks Asset Bundle: deploys the ingestion pipeline and the reconciliation job.
+#   databricks bundle validate
+#   databricks bundle deploy
+#   databricks bundle run mizan_reconcile
+bundle:
+  name: mizan
+
+variables:
+  catalog:
+    description: Unity Catalog catalog for this target
+    default: mizan_dev
+
+sync:
+  exclude:
+    - data/**
+    - infra/**
+    - tests/**
+    - docs/**
+    - .venv/**
+
+resources:
+  pipelines:
+    mizan_ingest:
+      name: mizan-ingest
+      catalog: ${var.catalog}
+      schema: silver
+      serverless: true
+      continuous: false
+      channel: CURRENT
+      libraries:
+        - file:
+            path: ./pipelines/ingest.py
+      configuration:
+        mizan.catalog: ${var.catalog}
+        mizan.landing: /Volumes/${var.catalog}/bronze/landing
+        mizan.src_path: ${workspace.file_path}/src
+
+  jobs:
+    mizan_reconcile:
+      name: mizan-reconcile
+      max_concurrent_runs: 1 # one writer for the gold tables
+      tasks:
+        - task_key: ingest
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.mizan_ingest.id}
+        - task_key: reconcile
+          depends_on:
+            - task_key: ingest
+          environment_key: default
+          spark_python_task:
+            python_file: ./src/mizan/jobs/reconcile_job.py
+            parameters:
+              - --catalog
+              - ${var.catalog}
+              - --src
+              - ${workspace.file_path}/src
+        - task_key: publish_report
+          depends_on:
+            - task_key: reconcile
+          environment_key: default
+          spark_python_task:
+            python_file: ./src/mizan/jobs/report_job.py
+            parameters:
+              - --catalog
+              - ${var.catalog}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2" # Python 3.11+: the kernel uses StrEnum
+      # No schedule: Free Edition has a daily compute quota, so runs are started by hand.
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-8988fec9-5084.cloud.databricks.com

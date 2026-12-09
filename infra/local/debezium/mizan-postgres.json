@@ -1,0 +1,25 @@
+{
+  "name": "mizan-postgres",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "debezium",
+    "database.password": "${env:DEBEZIUM_PASSWORD}",
+    "database.dbname": "mizan",
+    "topic.prefix": "mizan",
+    "table.include.list": "source.invoices,source.payments,source.decisions",
+    "publication.name": "mizan_pub",
+    "publication.autocreate.mode": "disabled",
+    "slot.name": "mizan_debezium",
+    "snapshot.mode": "initial",
+    "decimal.handling.mode": "string",
+    "tombstones.on.delete": "false",
+    "heartbeat.interval.ms": "10000",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}
