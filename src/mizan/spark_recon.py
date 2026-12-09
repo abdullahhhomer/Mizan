@@ -22,6 +22,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
+from mizan.governance import assert_sees_all
 from mizan.kernel import RULE_VERSION
 from mizan.recon_group import OUT_COLUMNS, reconcile_group_fn
 
@@ -63,6 +64,12 @@ DDL = {
         merchant_id STRING, item_type STRING, item_id STRING, run_id STRING,
         rule_version STRING, previous_status STRING, previous_reason STRING, status STRING,
         reason STRING, settled_minor BIGINT, balance_minor BIGINT, changed_at TIMESTAMP""",
+    "gold.report_snapshot": """
+        report_name STRING, merchant_id STRING, report_date DATE, run_id STRING,
+        published_at TIMESTAMP, invoices BIGINT, open BIGINT, partially_paid BIGINT, paid BIGINT,
+        overpaid BIGINT, needs_review BIGINT, reversed BIGINT, amount_due_minor BIGINT,
+        settled_minor BIGINT, open_balance_minor BIGINT, unallocated_payments_minor BIGINT,
+        payments_needing_review BIGINT""",
     "ops.recon_progress": "table_name STRING, version BIGINT, run_id STRING, updated_at TIMESTAMP",
     "ops.recon_runs": """
         run_id STRING, mode STRING, merchants INT, allocations BIGINT, statuses BIGINT,
@@ -199,6 +206,7 @@ def input_fingerprint(spark: SparkSession, catalog: str, merchants: list[str] | 
 
 def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool = False) -> dict:
     ensure_tables(spark, catalog)
+    assert_sees_all(spark, catalog)  # a writer that cannot see a row would duplicate it
     started = spark.sql("SELECT current_timestamp() AS t").first()["t"]
 
     try:

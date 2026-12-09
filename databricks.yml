@@ -40,7 +40,18 @@ resources:
       name: mizan-reconcile
       max_concurrent_runs: 1 # one writer for the gold tables
       tasks:
+        - task_key: govern # access table, row filter and mask: silver and gold depend on them
+          environment_key: default
+          spark_python_task:
+            python_file: ./src/mizan/jobs/govern_job.py
+            parameters:
+              - --catalog
+              - ${var.catalog}
+              - --src
+              - ${workspace.file_path}/src
         - task_key: ingest
+          depends_on:
+            - task_key: govern
           pipeline_task:
             pipeline_id: ${resources.pipelines.mizan_ingest.id}
         - task_key: reconcile
@@ -63,6 +74,8 @@ resources:
             parameters:
               - --catalog
               - ${var.catalog}
+              - --src
+              - ${workspace.file_path}/src
       environments:
         - environment_key: default
           spec:

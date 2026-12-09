@@ -4,29 +4,33 @@ A published figure is never overwritten: each run appends rows keyed by
 (report, merchant, report_date, run_id), so last Tuesday's numbers stay reproducible
 even after late data changes today's answer.
 
-Parameters: --catalog mizan_dev [--report-date YYYY-MM-DD]
+Parameters: --catalog mizan_dev --src <synced src folder> [--report-date YYYY-MM-DD]
 """
 
 from __future__ import annotations
 
 import argparse
-
-SNAPSHOT_DDL = """
-    report_name STRING, merchant_id STRING, report_date DATE, run_id STRING,
-    published_at TIMESTAMP, invoices BIGINT, open BIGINT, partially_paid BIGINT, paid BIGINT,
-    overpaid BIGINT, needs_review BIGINT, reversed BIGINT, amount_due_minor BIGINT,
-    settled_minor BIGINT, open_balance_minor BIGINT, unallocated_payments_minor BIGINT,
-    payments_needing_review BIGINT
-"""
+import sys
+from pathlib import Path
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--catalog", required=True)
+    parser.add_argument("--src", required=True)
     parser.add_argument("--report-date", default="")
     args = parser.parse_args()
 
+    # serverless runs this file through exec(), so __file__ is undefined: locate src from --src
+    sys.path[:0] = [p for p in (args.src, "/Workspace" + args.src) if Path(p).is_dir()][:1]
+    from mizan.jobs._bootstrap import add_src
+
+    add_src(args.src)
+
     from pyspark.sql import SparkSession
+
+    from mizan.governance import assert_sees_all
+    from mizan.spark_recon import ensure_tables
 
     spark = SparkSession.builder.getOrCreate()
     c = args.catalog
@@ -35,7 +39,8 @@ def main() -> None:
         if args.report_date
         else "to_date(from_utc_timestamp(current_timestamp(), 'Asia/Riyadh'))"
     )
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {c}.gold.report_snapshot ({SNAPSHOT_DDL})")
+    ensure_tables(spark, c)
+    assert_sees_all(spark, c)  # a writer that cannot see a row would duplicate it
     spark.sql(f"""
         MERGE INTO {c}.gold.report_snapshot t
         USING (

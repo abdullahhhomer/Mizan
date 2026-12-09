@@ -146,6 +146,13 @@ def cmd_upload_reference(args: argparse.Namespace) -> None:
     print(f"uploaded merchant settings to {args.dest}/merchants.jsonl")
 
 
+def cmd_isolation_check(args: argparse.Namespace) -> None:
+    from mizan.isolation import run
+
+    if not run(CATALOG, args.merchant, args.warehouse):
+        raise SystemExit(1)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mizan")
     sub = parser.add_subparsers(required=True)
@@ -188,6 +195,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     ur.add_argument("--data", default="data/sample")
     ur.add_argument("--dest", default=f"/Volumes/{CATALOG}/bronze/landing/reference")
     ur.set_defaults(func=cmd_upload_reference)
+
+    ic = sub.add_parser("isolation-check", help="query as separate principals; prove isolation")
+    ic.add_argument("--merchant", default="M001")
+    ic.add_argument("--warehouse", default=None, help="SQL warehouse id; default: the first")
+    ic.set_defaults(func=cmd_isolation_check)
 
     args = parser.parse_args(argv)
     args.func(args)

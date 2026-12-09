@@ -33,6 +33,7 @@ import mizan  # noqa: E402
 
 cloudpickle.register_pickle_by_value(mizan)  # ship our code inside UDFs to the workers
 from mizan.generator.ubl import UBLError, from_ubl  # noqa: E402
+from mizan.governance import row_filter_clause, silver_schema  # noqa: E402
 from mizan.money import format_minor  # noqa: E402
 
 OWNERS = {"invoices": "erp-integration", "payments": "payments-platform", "decisions": "ops-tools"}
@@ -347,6 +348,10 @@ for _name, (_source, _keys) in SILVER.items():
     dp.create_streaming_table(
         name=tbl("silver", _name),
         comment=f"Current {_name}, one row per key, newest source position wins",
+        # declared, so payer_name can carry its mask; must match the flow's output
+        schema=silver_schema(CATALOG, _name),
+        # each reader sees only the merchants ops.merchant_access maps them to
+        row_filter=row_filter_clause(CATALOG),
         table_properties={"delta.enableChangeDataFeed": "true"},
         cluster_by=["merchant_id"],
     )
