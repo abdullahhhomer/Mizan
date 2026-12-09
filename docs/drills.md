@@ -43,6 +43,19 @@ Drills 5 and 7–10 are out of scope for the time-boxed build. See the brief.
 
 **Fault.** This drill used the real source path: Postgres, Debezium, Redpanda, the bridge, then Databricks. A SAR 1,150.00 payment for merchant M001, dated 2026-12-06, referenced `INV-2026-990001`, an invoice that did not exist anywhere. The invoice was created three days later and arrived in a separate run.
 
+```mermaid
+sequenceDiagram
+    autonumber
+    participant PG as Postgres
+    participant DBX as Databricks run
+    participant G as gold
+    PG->>DBX: payment DRILL3-PAY-1, paid 6 Dec, "Payment for INV-2026-990001"
+    DBX->>G: payment open, reference_not_found, 3 days old in the aging view
+    Note over PG,G: the invoice does not exist anywhere yet
+    PG->>DBX: invoice INV-2026-990001, issued 9 Dec
+    DBX->>G: M001 recomputed: payment allocated, invoice paid, 115,000 halalas
+```
+
 **Result after the payment alone:** the payment was kept as an open item, neither dropped nor force-matched to something else. Its status was `open` with reason `reference_not_found`, and the missing invoice number was recorded on the item. `gold.open_items_aging` listed it as 3 days old, in the 0–7 day bucket.
 
 **Result after the invoice arrived:** that run picked up only M001, which was the one merchant with changes. It allocated the full 115,000 halalas by reference, the invoice became `paid`, and the payment's history reads `open` then `allocated`. The payment left the aging view.
@@ -54,6 +67,17 @@ Drills 5 and 7–10 are out of scope for the time-boxed build. See the brief.
 ## 4. Surprise schema change
 
 **Fault.** The payments team renamed `source.payments.reference_text` to `payment_reference` in Postgres, then wrote three payments for open M001 invoices: INV-2026-000033, INV-2026-000035 and INV-2026-000106. Debezium shipped them under the new field name.
+
+```mermaid
+flowchart LR
+    RN["source renames<br/>reference_text → payment_reference"] --> C1{"contract check"}
+    C1 -->|"unexpected and missing field"| Q["ops.quarantine<br/>3 records, none in silver"]
+    Q --> A["platform accepts the rename<br/>one alias line"]
+    A --> RP["mizan drill replay-quarantine"]
+    RP --> C2{"contract check"}
+    C2 -->|valid| S["silver<br/>references intact"]
+    S --> G["gold<br/>matched by reference"]
+```
 
 **Result, part one: nothing silently lost.** Before this drill, parsing with a fixed schema would have dropped the unknown field and set `reference_text` to null. Three payments would have reached silver without their references and gone unmatched. A new contract check now compares every change record's fields with the contract. All three records were quarantined with the reason `schema drift: unexpected field payment_reference; schema drift: missing field reference_text`, none reached silver, and gold was untouched.
 
