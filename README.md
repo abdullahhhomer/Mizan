@@ -19,6 +19,10 @@ Job runs are sped up, and the video says by how much. It was recorded with the s
 
 <!-- github-video -->
 
+
+https://github.com/user-attachments/assets/9e711247-908d-4c6c-b814-c6189632c7ea
+
+
 If the player does not appear, [download the video](docs/media/demo.mp4).
 
 ## Results
