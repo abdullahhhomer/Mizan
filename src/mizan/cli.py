@@ -174,6 +174,12 @@ def cmd_drill(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def cmd_demo(args: argparse.Namespace) -> None:
+    from mizan import demo
+
+    {"pay": demo.pay, "invoice": demo.invoice, "status": lambda: demo.status(CATALOG)}[args.step]()
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mizan")
     sub = parser.add_subparsers(required=True)
@@ -232,6 +238,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     dr.add_argument("--step", help="drill 3: pay | invoice; drill 4: quarantined | resolved")
     dr.add_argument("--merchant", default="M001", help="drill 11")
     dr.set_defaults(func=cmd_drill)
+
+    dm = sub.add_parser("demo", help="the demo video's live story: payment, then invoice")
+    dm.add_argument("step", choices=["pay", "invoice", "status"])
+    dm.set_defaults(func=cmd_demo)
 
     args = parser.parse_args(argv)
     args.func(args)

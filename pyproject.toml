@@ -23,6 +23,7 @@ dev = [
     "hypothesis>=6.100",
     "ruff>=0.6",
     "pandas>=2.1", # tests the Spark per-merchant function without Spark
+    "playwright>=1.65.3",
 ]
 
 [build-system]

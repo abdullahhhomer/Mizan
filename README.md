@@ -4,6 +4,23 @@ Multi-tenant invoice reconciliation on Databricks, for a fictional Saudi payment
 
 Mizan (ميزان) means "balance". Merchants send invoices, and payments arrive from banks and payment providers, often without a clean reference. Mizan works out which payment settles which invoice, and tells each merchant what is paid, what is not, and why. It gives the same answer after any retry, crash, redelivery or replay.
 
+## Demo
+
+![A job run on Databricks: govern, ingest, reconcile and publish_report, shown at 20×](docs/media/demo.gif)
+
+The full demo runs just over four minutes, with no sound. A strip under every scene explains what is happening as it happens. It records real runs on Databricks Free Edition:
+1. A payment arrives that names an invoice nobody has sent yet. The job keeps it open; nothing is guessed.
+2. Three days later the invoice arrives, and the payment is matched to it by its reference.
+3. The failure drills, the tenant row filter and mask, and the scores against known answers.
+
+Job runs are sped up, and the video says by how much. It was recorded with the scripts in [demo/](demo).
+
+<video src="docs/media/demo.webm" controls width="100%"></video>
+
+<!-- github-video -->
+
+If the player does not appear, [download the video](docs/media/demo.mp4).
+
 ## Results
 
 Everything below was measured on Databricks Free Edition (serverless). The dataset has 2,000 generated scenarios, 20 merchants, 2,219 invoices and 2,201 payments, and every true match is known.
@@ -14,7 +31,7 @@ Everything below was measured on Databricks Free Edition (serverless). The datas
 | Matching recall: true allocations found | **0.964**. Every miss is a case designed to go to a person: ambiguous candidates or a currency mismatch |
 | Gold tables compared with the local kernel on the same source data | **identical**: 2,132 allocations and 4,420 statuses, 0 rows different |
 | Tenant isolation, queried as real separate principals | **22/22 checks**: a merchant sees only its own rows in every table, and an unmapped principal sees none |
-| Failure drills | **54/54 checks across 6 drills**, described below |
+| Failure drills | **49/49 checks across 6 drills**, described below |
 
 | Drill | What was done to it | What it proved |
 |---|---|---|
@@ -200,6 +217,7 @@ Set the workspace host in [databricks.yml](databricks.yml) to your own. The dril
 | [src/mizan/governance.py](src/mizan/governance.py) | Access table, row filter, mask and the writer guard |
 | [src/mizan/drills.py](src/mizan/drills.py), [drill_tools.py](src/mizan/drill_tools.py) | Failure drills and their checks |
 | [infra/local](infra/local) | Postgres, Debezium and Redpanda for local change capture |
+| [demo](demo) | Records and assembles the demo video: browser scenes, terminal replays, captions |
 | [docs](docs) | Decision records and drill results; the original brief is [idea.md](idea.md) |
 
 ## Scope
