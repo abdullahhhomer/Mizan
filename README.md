@@ -204,7 +204,7 @@ Set the workspace host in [databricks.yml](databricks.yml) to your own. The dril
 
 ## Scope
 
-This was built in two days from a 16-week brief, so some parts were cut on purpose:
+The implementation was based on a 16-week brief, with certain components intentionally excluded from the scope:
 - Snowflake and Terraform;
 - the 100-million-row history and the skew and spike load tests (drills 7 and 8);
 - shadow recompute for a bad rule (drill 9);
