@@ -82,6 +82,24 @@ resources:
             environment_version: "2" # Python 3.11+: the kernel uses StrEnum
       # No schedule: Free Edition has a daily compute quota, so runs are started by hand.
 
+    mizan_drill_crash:
+      name: mizan-drill-6-crash-between-writes
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: drill
+          environment_key: default
+          spark_python_task:
+            python_file: ./src/mizan/jobs/drill_crash_job.py
+            parameters:
+              - --catalog
+              - ${var.catalog}
+              - --src
+              - ${workspace.file_path}/src
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"
+
 targets:
   dev:
     mode: development

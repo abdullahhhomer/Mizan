@@ -88,7 +88,65 @@ def main() -> None:
         WHERE NOT is_deleted
         GROUP BY merchant_id, issue_date, currency
     """)
-    print("published merchant_daily_position and refreshed gold.vat_daily")
+    # Open items by age, so items waiting too long are visible (drill 3). Age counts from
+    # the business date the item happened, not when it reached us.
+    spark.sql(f"""
+        CREATE OR REPLACE VIEW {c}.gold.open_items_aging AS
+        WITH dated AS (
+          SELECT s.merchant_id, s.item_type, s.item_id, s.status, s.reason, s.currency,
+                 s.balance_minor, s.candidates,
+                 coalesce(i.issue_date,
+                          to_date(from_utc_timestamp(p.paid_at, 'Asia/Riyadh'))) AS item_date
+          FROM {c}.gold.recon_status s
+          LEFT JOIN {c}.silver.invoices i
+            ON s.item_type IN ('invoice', 'credit_note') AND i.merchant_id = s.merchant_id
+           AND i.invoice_id = s.item_id
+          LEFT JOIN {c}.silver.payments p
+            ON s.item_type IN ('payment', 'refund') AND p.merchant_id = s.merchant_id
+           AND p.payment_id = s.item_id
+          WHERE s.status IN ('open', 'partially_paid', 'partially_allocated', 'needs_review'))
+        SELECT *,
+               datediff(to_date(from_utc_timestamp(current_timestamp(), 'Asia/Riyadh')),
+                        item_date) AS age_days,
+               CASE WHEN datediff(to_date(from_utc_timestamp(current_timestamp(),
+                                  'Asia/Riyadh')), item_date) <= 7 THEN '0-7 days'
+                    WHEN datediff(to_date(from_utc_timestamp(current_timestamp(),
+                                  'Asia/Riyadh')), item_date) <= 30 THEN '8-30 days'
+                    ELSE 'over 30 days' END AS age_bucket
+        FROM dated
+    """)
+
+    # Quarantined change records not yet superseded in silver: the replay worklist.
+    spark.sql(f"""
+        CREATE OR REPLACE VIEW {c}.ops.quarantine_open AS
+        WITH q AS (
+          SELECT q.*,
+                 coalesce(get_json_object(payload, '$.after.merchant_id'),
+                          get_json_object(payload, '$.before.merchant_id')) AS merchant_id,
+                 coalesce(get_json_object(payload, '$.after.invoice_id'),
+                          get_json_object(payload, '$.before.invoice_id'),
+                          get_json_object(payload, '$.after.payment_id'),
+                          get_json_object(payload, '$.before.payment_id'),
+                          get_json_object(payload, '$.after.decision_id'),
+                          get_json_object(payload, '$.before.decision_id')) AS record_id,
+                 CAST(get_json_object(payload, '$.source.lsn') AS BIGINT) AS source_seq
+          FROM {c}.ops.quarantine q)
+        SELECT * FROM q
+        WHERE source_system <> 'cdc'
+           OR NOT EXISTS (SELECT 1 FROM {c}.silver.invoices s WHERE q.entity = 'invoices'
+                          AND s.merchant_id = q.merchant_id AND s.invoice_id = q.record_id
+                          AND s.source_seq >= q.source_seq)
+          AND NOT EXISTS (SELECT 1 FROM {c}.silver.payments s WHERE q.entity = 'payments'
+                          AND s.merchant_id = q.merchant_id AND s.payment_id = q.record_id
+                          AND s.source_seq >= q.source_seq)
+          AND NOT EXISTS (SELECT 1 FROM {c}.silver.decisions s WHERE q.entity = 'decisions'
+                          AND s.merchant_id = q.merchant_id AND s.decision_id = q.record_id
+                          AND s.source_seq >= q.source_seq)
+    """)
+    print(
+        "published merchant_daily_position; refreshed gold.vat_daily, "
+        "gold.open_items_aging and ops.quarantine_open"
+    )
 
 
 if __name__ == "__main__":

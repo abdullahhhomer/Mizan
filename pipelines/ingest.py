@@ -89,10 +89,15 @@ def ubl_files():
 
 @dp.view(name="cdc_events_distinct", comment="Delivery duplicates removed")
 def cdc_events_distinct():
+    # The watermark is on arrival time, not Kafka time. Spark drops rows older than the
+    # watermark, so a Kafka-time watermark would silently discard a topic that fell more
+    # than a day behind the others (a bridge outage, a slow connector). Arrival time only
+    # moves forward, so nothing is ever late; a redelivered copy is still caught if it
+    # lands within a day of the original. Older copies reach AUTO CDC, which ignores a
+    # change whose log position is not newer than the row it already has.
     return (
         spark.readStream.table(tbl("bronze", "cdc_events"))  # noqa: F821
-        .withColumn("kafka_ts", F.timestamp_millis("kafka_timestamp_ms"))
-        .withWatermark("kafka_ts", "1 day")
+        .withWatermark("ingested_at", "1 day")
         .dropDuplicatesWithinWatermark(["topic", "partition", "offset"])
     )
 
@@ -143,10 +148,53 @@ def _missing(*cols: str) -> list[tuple[F.Column, str]]:
     return [(F.col(c).isNull() | (F.col(c) == ""), f"missing {c}") for c in cols]
 
 
+# Source column renames the platform has accepted, per table: {new name: contract name}.
+# Until a rename is listed here, records that use it are quarantined as schema drift.
+CONTRACT_ALIASES: dict[str, dict[str, str]] = {
+    "invoices": {},
+    # 2026-12-09: the payments team renamed reference_text (drill 4); both names accepted
+    "payments": {"payment_reference": "reference_text"},
+    "decisions": {},
+}
+
+
+def _names_for(table: str, column: str) -> list[str]:
+    return [column] + [a for a, c in CONTRACT_ALIASES[table].items() if c == column]
+
+
+def _schema_drift(table: str) -> F.Column:
+    """Fields the record has that the contract does not know, and contract fields it lacks.
+
+    Parsing with a fixed schema ignores unknown fields and returns null for missing ones,
+    so a renamed column would otherwise arrive as a silent null.
+    """
+    columns = SOURCE_ROWS[table].fieldNames()
+    row = F.coalesce(F.get_json_object("value", "$.after"), F.get_json_object("value", "$.before"))
+    keys = F.json_object_keys(row)
+    known = F.array(*[F.lit(n) for c in columns for n in _names_for(table, c)])
+    unexpected = F.array_except(keys, known)
+    missing = F.array_compact(F.array(*[
+        F.when(~F.arrays_overlap(keys, F.array(*map(F.lit, _names_for(table, c)))), F.lit(c))
+        for c in columns
+    ]))  # fmt: skip
+    return F.concat_ws(
+        "; ",
+        F.when(F.size(unexpected) > 0,
+               F.concat(F.lit("schema drift: unexpected field "), F.array_join(unexpected, ", "))),
+        F.when(F.size(missing) > 0,
+               F.concat(F.lit("schema drift: missing field "), F.array_join(missing, ", "))),
+    )  # fmt: skip
+
+
 def _cdc(table: str):
+    contract = SOURCE_ROWS[table]
+    aliases = CONTRACT_ALIASES[table]
+    parsed = T.StructType(
+        contract.fields + [T.StructField(a, contract[c].dataType) for a, c in aliases.items()]
+    )
     envelope = T.StructType([
-        T.StructField("before", SOURCE_ROWS[table]),
-        T.StructField("after", SOURCE_ROWS[table]),
+        T.StructField("before", parsed),
+        T.StructField("after", parsed),
         T.StructField("op", S),
         T.StructField("source", T.StructType([T.StructField("lsn", L)])),
     ])  # fmt: skip
@@ -157,15 +205,23 @@ def _cdc(table: str):
             F.from_json("value", envelope).alias("e"),
             F.col("value").alias("payload"),
             F.concat_ws(":", "topic", "partition", "offset").alias("source_ref"),
+            _schema_drift(table).alias("schema_drift"),
             "ingested_at",
         )
+        .withColumn("raw", F.coalesce("e.after", "e.before"))
         .select(
-            F.coalesce("e.after", "e.before").alias("r"),
+            F.struct(
+                *[
+                    F.coalesce(*[F.col(f"raw.{n}") for n in _names_for(table, c)]).alias(c)
+                    for c in contract.fieldNames()
+                ]
+            ).alias("r"),  # fmt: skip
             (F.col("e.op") == "d").alias("is_deleted"),
             F.col("e.source.lsn").alias("source_seq"),
             F.lit("cdc").alias("source_system"),
             "source_ref",
             "payload",
+            "schema_drift",
             "ingested_at",
         )
     )
@@ -175,13 +231,14 @@ INVOICE_COLUMNS = [
     "merchant_id", "invoice_id", "invoice_number", "doc_type", "customer_id", "issue_date",
     "currency", "net_amount", "vat_amount", "total_amount", "original_invoice_id",
     "original_invoice_number", "updated_at", "is_deleted", "source_seq", "source_system",
-    "source_ref", "payload", "ingested_at",
+    "source_ref", "payload", "schema_drift", "ingested_at",
 ]  # fmt: skip
 
 
 def _invoice_contract(df):
     unparseable = (F.col("source_system") == "ubl") & (F.col("payload") != "")
     return df.withColumn("contract_errors", _errors(
+        (F.col("schema_drift") != "", F.col("schema_drift")),
         (unparseable, F.concat(F.lit("unparseable UBL: "), F.col("payload"))),
         *_missing("merchant_id", "invoice_id", "invoice_number", "currency"),
         (F.col("issue_date").isNull(), "missing or invalid issue_date"),
@@ -227,7 +284,8 @@ def invoice_changes():
         _money("vat_amount").alias("vat_amount"),
         _money("total_amount").alias("total_amount"),
         _ts("updated_at").alias("updated_at"),
-        "is_deleted", "source_seq", "source_system", "source_ref", "payload", "ingested_at",
+        "is_deleted", "source_seq", "source_system", "source_ref", "payload", "schema_drift",
+        "ingested_at",
     )  # fmt: skip
     ubl = (
         spark.readStream.table(tbl("bronze", "ubl_files"))  # noqa: F821
@@ -249,6 +307,7 @@ def invoice_changes():
             F.lit("ubl").alias("source_system"),
             F.col("source_file").alias("source_ref"),
             F.coalesce(F.col("r.error"), F.lit("")).alias("payload"),
+            F.lit("").alias("schema_drift"),
             "ingested_at",
         )
     )  # fmt: skip
@@ -266,9 +325,11 @@ def payment_changes():
         F.coalesce(_money("fee"), F.lit(0).cast("decimal(18,2)")).alias("fee"),
         _ts("paid_at").alias("paid_at"),
         _ts("updated_at").alias("updated_at"),
-        "is_deleted", "source_seq", "source_system", "source_ref", "payload", "ingested_at",
+        "is_deleted", "source_seq", "source_system", "source_ref", "payload", "schema_drift",
+        "ingested_at",
     )  # fmt: skip
     return df.withColumn("contract_errors", _errors(
+        (F.col("schema_drift") != "", F.col("schema_drift")),
         *_missing("merchant_id", "payment_id", "provider", "currency"),
         (~F.col("kind").isin("payment", "refund", "chargeback") | F.col("kind").isNull(),
          "invalid kind"),
@@ -285,9 +346,11 @@ def decision_changes():
                                              "reason")],
         _money("amount").alias("amount"),
         _ts("decided_at").alias("decided_at"),
-        "is_deleted", "source_seq", "source_system", "source_ref", "payload", "ingested_at",
+        "is_deleted", "source_seq", "source_system", "source_ref", "payload", "schema_drift",
+        "ingested_at",
     )  # fmt: skip
     return df.withColumn("contract_errors", _errors(
+        (F.col("schema_drift") != "", F.col("schema_drift")),
         *_missing("merchant_id", "decision_id", "payment_id", "invoice_id", "decided_by"),
         (~F.col("action").isin("allocate", "exclude") | F.col("action").isNull(),
          "invalid action"),
@@ -342,7 +405,7 @@ for _name, (_source, _keys) in SILVER.items():
         return (
             spark.readStream.table(source)  # noqa: F821
             .where("contract_errors = ''")
-            .drop("contract_errors", "payload")
+            .drop("contract_errors", "payload", "schema_drift")
         )
 
     dp.create_streaming_table(

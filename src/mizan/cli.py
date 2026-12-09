@@ -153,6 +153,27 @@ def cmd_isolation_check(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def cmd_drill(args: argparse.Namespace) -> None:
+    from mizan import drill_tools as d
+
+    actions = {
+        "redeliver": lambda: d.redeliver(CATALOG),
+        "stale": lambda: d.stale(CATALOG),
+        "early-payment": lambda: d.early_payment(args.step),
+        "schema-change": lambda: d.schema_change(CATALOG),
+        "replay-quarantine": lambda: d.replay_quarantine(CATALOG),
+        "explain": lambda: d.explain_report(CATALOG, args.merchant),
+        "verify": lambda: {
+            "1": lambda: d.verify(CATALOG, "1"),
+            "2": lambda: d.verify(CATALOG, "2"),
+            "3": lambda: d.verify_early_payment(CATALOG, args.step),
+            "4": lambda: d.verify_schema_change(CATALOG, args.step),
+        }[args.drill](),
+    }
+    if actions[args.action]() is False:
+        raise SystemExit(1)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mizan")
     sub = parser.add_subparsers(required=True)
@@ -200,6 +221,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     ic.add_argument("--merchant", default="M001")
     ic.add_argument("--warehouse", default=None, help="SQL warehouse id; default: the first")
     ic.set_defaults(func=cmd_isolation_check)
+
+    dr = sub.add_parser("drill", help="inject a failure drill's fault, or verify the outcome")
+    dr.add_argument(
+        "action",
+        choices=["redeliver", "stale", "early-payment", "schema-change", "replay-quarantine",
+                 "explain", "verify"],
+    )  # fmt: skip
+    dr.add_argument("drill", nargs="?", choices=["1", "2", "3", "4"], help="for verify")
+    dr.add_argument("--step", help="drill 3: pay | invoice; drill 4: quarantined | resolved")
+    dr.add_argument("--merchant", default="M001", help="drill 11")
+    dr.set_defaults(func=cmd_drill)
 
     args = parser.parse_args(argv)
     args.func(args)

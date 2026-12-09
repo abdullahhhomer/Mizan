@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import dataclass
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -79,10 +80,32 @@ DDL = {
 SILVER_TABLES = ("invoices", "payments", "decisions")
 
 
-def ensure_tables(spark: SparkSession, catalog: str) -> None:
+@dataclass(frozen=True)
+class Target:
+    """Where a run writes. LIVE is production; drills and shadow recomputes use another."""
+
+    gold: str = "gold"
+    ops: str = "ops"
+
+    def table(self, catalog: str, name: str) -> str:
+        layer, table = name.split(".")
+        return f"{catalog}.{self.gold if layer == 'gold' else self.ops}.{table}"
+
+
+LIVE = Target()
+CRASH_POINTS = ("history", "allocation", "status", "progress")
+
+
+class SimulatedCrash(RuntimeError):
+    """Raised by a drill to stop a run between two writes."""
+
+
+def ensure_tables(spark: SparkSession, catalog: str, target: Target = LIVE) -> None:
     for name, cols in DDL.items():
+        if target != LIVE and name == "gold.report_snapshot":
+            continue
         cluster = " CLUSTER BY (merchant_id)" if name.startswith("gold.") else ""
-        spark.sql(f"CREATE TABLE IF NOT EXISTS {catalog}.{name} ({cols}){cluster}")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {target.table(catalog, name)} ({cols}){cluster}")
 
 
 # --- facts ---------------------------------------------------------------------------------
@@ -160,12 +183,14 @@ def _latest_version(spark: SparkSession, table: str) -> int:
     return int(spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()["version"])
 
 
-def changed_merchants(spark: SparkSession, catalog: str) -> tuple[list[str] | None, dict[str, int]]:
+def changed_merchants(
+    spark: SparkSession, catalog: str, target: Target = LIVE
+) -> tuple[list[str] | None, dict[str, int]]:
     """Merchants with silver changes since the last run. None means recompute everyone."""
     versions = {t: _latest_version(spark, f"{catalog}.silver.{t}") for t in SILVER_TABLES}
     done = {
         r["table_name"]: r["version"]
-        for r in spark.table(f"{catalog}.ops.recon_progress").collect()
+        for r in spark.table(target.table(catalog, "ops.recon_progress")).collect()
     }
     if set(done) != set(SILVER_TABLES):
         return None, versions
@@ -204,13 +229,28 @@ def input_fingerprint(spark: SparkSession, catalog: str, merchants: list[str] | 
 # --- the run ----------------------------------------------------------------------------------
 
 
-def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool = False) -> dict:
-    ensure_tables(spark, catalog)
+def run(
+    spark: SparkSession,
+    catalog: str,
+    settings: dict[str, dict],
+    full: bool = False,
+    target: Target = LIVE,
+    crash_after: str | None = None,
+) -> dict:
+    """One reconciliation run. crash_after (drills only) stops it after the named write."""
+    if crash_after is not None and crash_after not in CRASH_POINTS:
+        raise ValueError(f"crash_after must be one of {CRASH_POINTS}")
+
+    def step_done(step: str) -> None:
+        if step == crash_after:
+            raise SimulatedCrash(f"simulated crash after the {step} write")
+
+    ensure_tables(spark, catalog, target)
     assert_sees_all(spark, catalog)  # a writer that cannot see a row would duplicate it
     started = spark.sql("SELECT current_timestamp() AS t").first()["t"]
 
     try:
-        merchants, versions = changed_merchants(spark, catalog)
+        merchants, versions = changed_merchants(spark, catalog, target)
     except Exception as e:  # change feed unavailable: fall back to the always-correct path
         log.warning("change detection failed, recomputing everything: %s", e)
         merchants, versions = None, {}
@@ -233,7 +273,9 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
     out.where("record_type = 'allocation'").createOrReplaceTempView("new_allocation")
     out.where("record_type = 'status'").createOrReplaceTempView("new_status")
 
-    g = f"{catalog}.gold"
+    allocation = target.table(catalog, "gold.allocation")
+    status = target.table(catalog, "gold.recon_status")
+    history = target.table(catalog, "gold.recon_history")
     scope = (
         "TRUE"
         if merchants is None
@@ -247,7 +289,7 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
                t.status AS previous_status, t.reason AS previous_reason, s.status, s.reason,
                s.settled_minor, s.balance_minor, current_timestamp() AS changed_at
         FROM new_status s
-        LEFT JOIN {g}.recon_status t
+        LEFT JOIN {status} t
           ON t.merchant_id = s.merchant_id AND t.item_type = s.item_type
          AND t.item_id = s.item_id
         WHERE t.item_id IS NULL
@@ -258,15 +300,16 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
     """)
     history_rows = spark.table("status_changes").count()
     spark.sql(f"""
-        MERGE INTO {g}.recon_history t USING status_changes s
+        MERGE INTO {history} t USING status_changes s
         ON t.merchant_id = s.merchant_id AND t.item_type = s.item_type
        AND t.item_id = s.item_id AND t.run_id = s.run_id
         WHEN NOT MATCHED THEN INSERT *
     """)
+    step_done("history")
 
     # 2. allocations: upsert, and retire what no longer applies (never delete).
     spark.sql(f"""
-        MERGE INTO {g}.allocation t USING new_allocation s
+        MERGE INTO {allocation} t USING new_allocation s
         ON t.merchant_id = s.merchant_id AND t.payment_id = s.payment_id
        AND t.invoice_id = s.invoice_id
         WHEN MATCHED AND NOT (t.amount_minor <=> s.amount_minor AND t.method <=> s.method
@@ -283,10 +326,11 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
           THEN UPDATE SET is_active = FALSE, retired_at = current_timestamp(),
                last_run_id = '{run_id}'
     """)
+    step_done("allocation")
 
     # 3. statuses
     spark.sql(f"""
-        MERGE INTO {g}.recon_status t USING new_status s
+        MERGE INTO {status} t USING new_status s
         ON t.merchant_id = s.merchant_id AND t.item_type = s.item_type
        AND t.item_id = s.item_id
         WHEN MATCHED AND NOT (t.status <=> s.status AND t.reason <=> s.reason
@@ -307,6 +351,7 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
                   s.amount_minor, s.settled_minor, s.balance_minor, s.candidates,
                   s.related_id, s.rule_version, s.run_id, current_timestamp())
     """)
+    step_done("status")
 
     # 4. progress and run log
     if versions:
@@ -314,7 +359,7 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
             list(versions.items()), "table_name STRING, version BIGINT"
         ).createOrReplaceTempView("consumed_versions")
         spark.sql(f"""
-            MERGE INTO {catalog}.ops.recon_progress t
+            MERGE INTO {target.table(catalog, "ops.recon_progress")} t
             USING consumed_versions s
             ON t.table_name = s.table_name
             WHEN MATCHED THEN UPDATE SET version = s.version, run_id = '{run_id}',
@@ -322,6 +367,7 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
             WHEN NOT MATCHED THEN INSERT (table_name, version, run_id, updated_at)
                  VALUES (s.table_name, s.version, '{run_id}', current_timestamp())
         """)
+    step_done("progress")
 
     counts = out.groupBy("record_type").count().collect()
     by_type = {r["record_type"]: r["count"] for r in counts}
@@ -347,6 +393,6 @@ def run(spark: SparkSession, catalog: str, settings: dict[str, dict], full: bool
     ).withColumn("finished_at", F.current_timestamp()).select(
         "run_id", "mode", "merchants", "allocations", "statuses", "history_rows",
         "started_at", "finished_at", "latest_source_commit",
-    ).write.mode("append").saveAsTable(f"{catalog}.ops.recon_runs")  # fmt: skip
+    ).write.mode("append").saveAsTable(target.table(catalog, "ops.recon_runs"))  # fmt: skip
     log.info("done: %s", stats)
     return stats

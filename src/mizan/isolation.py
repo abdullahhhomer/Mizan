@@ -23,6 +23,7 @@ from mizan.governance import (
     SILVER_TABLES,
     consumer_grant_sql,
 )
+from mizan.warehouse import QueryError, query
 
 MERCHANT_SP = "mizan-isolation-merchant"
 UNMAPPED_SP = "mizan-isolation-unmapped"
@@ -30,10 +31,6 @@ READABLE = (
     [f"gold.{t}" for t in GOLD_TABLES] + ["gold.vat_daily"] + [f"silver.{t}" for t in SILVER_TABLES]
 )
 DENIED = [ACCESS_TABLE, "ops.recon_runs", "bronze.cdc_events"]
-
-
-class QueryError(Exception):
-    pass
 
 
 @dataclass
@@ -50,17 +47,7 @@ class Report:
 
 
 def _sql(w, warehouse: str, statement: str) -> list[list[str]]:
-    from databricks.sdk.service.sql import StatementState
-
-    r = w.statement_execution.execute_statement(
-        statement=statement, warehouse_id=warehouse, wait_timeout="50s"
-    )
-    while r.status.state in (StatementState.PENDING, StatementState.RUNNING):
-        time.sleep(2)
-        r = w.statement_execution.get_statement(r.statement_id)
-    if r.status.state != StatementState.SUCCEEDED:
-        raise QueryError(r.status.error.message if r.status.error else str(r.status.state))
-    return (r.result.data_array if r.result else None) or []
+    return query(w, warehouse, statement)
 
 
 def _principal(w, name: str):
